@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Edots Files
+Comment=Fast, theme-aware file manager for Edots
+Exec=edots-fm %U
+Icon=edots-fm
+Terminal=false
+Categories=System;FileManager;Utility;
+MimeType=inode/directory;
+StartupNotify=true
+Keywords=files;folder;manager;

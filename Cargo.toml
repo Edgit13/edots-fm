@@ -1,0 +1,19 @@
+[package]
+name = "edots-fm"
+version = "0.1.0"
+edition = "2021"
+description = "Edots file manager: Rust + egui, themes synced with the Edots shell"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+serde_json = "1"
+libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
