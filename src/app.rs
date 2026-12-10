@@ -1,8 +1,10 @@
 use crate::{
+    bookmarks::{self, Bookmark},
     config::{Settings, Start},
     fsx::{self, Entry, Job, Kind, Op, Place, SortKey},
     icons::{self, Ico},
     ipc,
+    search::{self, Age},
     theme::{mix, Design, Look, Theme},
     thumbs::Thumbs,
 };
@@ -18,6 +20,7 @@ use std::{
     time::SystemTime,
 };
 
+mod bookmarks_ui;
 mod settings_ui;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -39,6 +42,9 @@ struct Tab {
     anchor: usize,
     cursor: Option<usize>,
     filter: String,
+    query: String,
+    query_at: Option<f64>,
+    search: Option<SearchRun>,
     loaded_at: f64,
     fresh: bool,
     mtime: Option<SystemTime>,
@@ -62,6 +68,9 @@ impl Tab {
             anchor: 0,
             cursor: None,
             filter: String::new(),
+            query: String::new(),
+            query_at: None,
+            search: None,
             loaded_at: -10.0,
             fresh: true,
             mtime: None,
@@ -82,7 +91,36 @@ impl Tab {
     }
 }
 
+struct SearchRun {
+    handle: search::Handle,
+    running: bool,
+    scanned: u64,
+    truncated: bool,
+}
+
+/// Payload for dragging the current selection. `copy` is decided when the drag
+/// starts, so holding Ctrl keeps copying even if it is released later.
+#[derive(Clone)]
+struct DragFiles {
+    paths: Vec<PathBuf>,
+    copy: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    Here,
+    Home,
+    Computer,
+}
+
 enum Act {
+    TogglePin(Vec<PathBuf>),
+    PinSelected,
+    EditMark(usize),
+    MarkMove(usize, i32),
+    MarkRemove(usize),
+    Reveal(PathBuf),
+    ExitSearch,
     Go(PathBuf),
     NewTab(PathBuf),
     Open(PathBuf),
@@ -93,6 +131,7 @@ enum Act {
     Copy,
     Cut,
     Paste(Option<PathBuf>),
+    DropFiles(Vec<PathBuf>, PathBuf, bool),
     Trash,
     DeleteAsk,
     Rename(PathBuf),
@@ -142,6 +181,19 @@ impl Tmp {
 }
 
 pub struct App {
+    marks: Vec<Bookmark>,
+    mark_edit: Option<bookmarks_ui::MarkEdit>,
+    mark_drag: Option<usize>,
+    mark_rects: Vec<Rect>,
+    marks_at: f64,
+    scope: Scope,
+    s_kind: Option<Kind>,
+    s_age: Age,
+    s_contents: bool,
+    search_open: bool,
+    search_hidden: bool,
+    searching: bool,
+    search_base: PathBuf,
     cfg: Settings,
     settings_open: bool,
     cfg_changed: bool,
@@ -158,6 +210,7 @@ pub struct App {
     mounts: Vec<Place>,
     mounts_at: f64,
     clip: Option<(Vec<PathBuf>, bool)>,
+    drop_rects: Vec<(Rect, PathBuf)>,
     addr: Option<AddrEdit>,
     rename: Option<(PathBuf, String, bool)>,
     dialog: Option<Dialog>,
@@ -172,6 +225,11 @@ pub struct App {
     pending: Option<(PathBuf, bool)>,
     checked_at: f64,
     title: String,
+    /// Native drag source (Wayland) used to drag files out into other apps.
+    dnd: Option<crate::dnd_out::DndOut>,
+    /// A drag handed over to the compositor; egui never sees its button release.
+    ext_drag: bool,
+    release_at: Option<Pos2>,
 }
 
 // ------------------------------------------------------------------ helpers
@@ -329,6 +387,41 @@ fn icon_btn(ui: &mut Ui, l: &Look, ico: Ico, enabled: bool, active: bool, tip: &
     resp.on_hover_text(tip)
 }
 
+fn loc_label(parent: &Path, base: &Path) -> String {
+    if let Ok(r) = parent.strip_prefix(base) {
+        return r.to_string_lossy().into_owned();
+    }
+    let h = fsx::home();
+    match parent.strip_prefix(&h) {
+        Ok(r) => format!("~/{}", r.display()),
+        Err(_) => parent.to_string_lossy().into_owned(),
+    }
+}
+
+fn chip(ui: &mut Ui, l: &Look, group: &str, label: &str, on: bool) -> bool {
+    let font = l.font(13.0);
+    let w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE).size().x + 24.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+    let id = Id::new(("chip", group, label));
+    let resp = ui.interact(rect, id, Sense::click());
+    let t = ui.ctx().animate_bool_with_time(id.with("t"), on, 0.15);
+    let h = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
+    let rad = if l.design == Design::Linear { egui::CornerRadius::same(2) } else { egui::CornerRadius::same(14) };
+    let p = ui.painter();
+    p.rect_filled(rect, rad, mix(mix(l.p.surface, l.p.hi, h), l.p.accent, 0.3 * t));
+    if l.design != Design::Material || t > 0.01 {
+        p.rect_stroke(rect, rad, Stroke::new(1.0, mix(l.p.outline, l.p.accent, t)), StrokeKind::Inside);
+    }
+    p.text(rect.center(), Align2::CENTER_CENTER, label, font, mix(l.p.dim, l.p.text, t.max(h)));
+    resp.clicked()
+}
+
+fn tag(ui: &mut Ui, l: &Look, text: &str) {
+    let g = ui.painter().layout_no_wrap(l.caps(text), l.label(11.5), l.p.dim);
+    let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 6.0, 28.0), Sense::hover());
+    ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, l.p.dim);
+}
+
 fn text_at(ui: &Ui, clip: Rect, pos: Pos2, al: Align2, s: &str, f: FontId, c: Color32) {
     ui.painter().with_clip_rect(clip).text(pos, al, s, f, c);
 }
@@ -346,7 +439,29 @@ impl App {
             Start::Custom if Path::new(&cfg.start_path).is_dir() => PathBuf::from(&cfg.start_path),
             _ => fsx::home(),
         });
+        let dnd = {
+            use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+            match (cc.display_handle().map(|h| h.as_raw()), cc.window_handle().map(|h| h.as_raw())) {
+                (Ok(RawDisplayHandle::Wayland(d)), Ok(RawWindowHandle::Wayland(w))) => unsafe {
+                    crate::dnd_out::DndOut::new(d.display.as_ptr(), w.surface.as_ptr())
+                },
+                _ => None,
+            }
+        };
         let mut app = Self {
+            marks: bookmarks::load(),
+            mark_edit: None,
+            mark_drag: None,
+            mark_rects: vec![],
+            marks_at: 0.0,
+            scope: Scope::Here,
+            s_kind: None,
+            s_age: Age::Any,
+            s_contents: false,
+            search_open: false,
+            search_hidden: false,
+            searching: false,
+            search_base: PathBuf::new(),
             theme: Theme::new(&cfg),
             settings_open: false,
             cfg_changed: false,
@@ -362,6 +477,7 @@ impl App {
             mounts: fsx::mounts(),
             mounts_at: 0.0,
             clip: None,
+            drop_rects: vec![],
             addr: None,
             rename: None,
             dialog: None,
@@ -376,6 +492,9 @@ impl App {
             pending: None,
             checked_at: 0.0,
             title: String::new(),
+            dnd,
+            ext_drag: false,
+            release_at: None,
             cfg,
         };
         app.load(0, &ctx);
@@ -437,8 +556,56 @@ impl App {
     }
 
     fn load(&mut self, idx: usize, ctx: &Context) {
+        if self.tabs[idx].search.is_some() {
+            self.start_search(idx, ctx);
+            return;
+        }
         let p = self.tabs[idx].path.clone();
         self.tabs[idx].loading = Some(fsx::spawn_read(p, ctx.clone()));
+    }
+
+    fn start_search(&mut self, idx: usize, ctx: &Context) {
+        let text = self.tabs[idx].query.trim().to_owned();
+        if text.is_empty() && self.s_kind.is_none() && self.s_age == Age::Any {
+            self.exit_search(idx, ctx);
+            return;
+        }
+        let root = match self.scope {
+            Scope::Here => self.tabs[idx].path.clone(),
+            Scope::Home => fsx::home(),
+            Scope::Computer => PathBuf::from("/"),
+        };
+        let q = search::Query { text, root, kind: self.s_kind, age: self.s_age, contents: self.s_contents, hidden: self.hidden };
+        let handle = search::spawn(q, ctx.clone());
+        self.search_hidden = self.hidden;
+        let now = ctx.input(|i| i.time);
+        let t = &mut self.tabs[idx];
+        t.search = Some(SearchRun { handle, running: true, scanned: 0, truncated: false });
+        t.query_at = None;
+        t.entries.clear();
+        t.vis.clear();
+        t.sel.clear();
+        t.cursor = None;
+        t.error = None;
+        t.loading = None;
+        t.loaded_at = now;
+        t.fresh = false;
+        t.want_scroll = Some(0.0);
+    }
+
+    fn exit_search(&mut self, idx: usize, ctx: &Context) {
+        let t = &mut self.tabs[idx];
+        let was = t.search.take().is_some();
+        t.query.clear();
+        t.query_at = None;
+        if was {
+            t.entries.clear();
+            t.vis.clear();
+            t.sel.clear();
+            t.cursor = None;
+            t.fresh = true;
+            self.load(idx, ctx);
+        }
     }
 
     fn go(&mut self, path: PathBuf, push: bool, ctx: &Context) {
@@ -449,6 +616,12 @@ impl App {
             t.back.push(old);
             t.fwd.clear();
         }
+        if t.search.take().is_some() {
+            t.entries.clear();
+            t.vis.clear();
+        }
+        t.query.clear();
+        t.query_at = None;
         t.path = path;
         t.sel.clear();
         t.cursor = None;
@@ -564,6 +737,58 @@ impl App {
     fn poll(&mut self, ctx: &Context) {
         let now = ctx.input(|i| i.time);
         self.thumbs.poll(ctx);
+        if now - self.marks_at > 3.0 {
+            self.marks_at = now;
+            for m in &mut self.marks {
+                m.refresh();
+            }
+        }
+
+        // recursive search: stream results, debounce typing
+        let mut restart: Vec<usize> = vec![];
+        for i in 0..self.tabs.len() {
+            let mut msgs = vec![];
+            if let Some(sr) = &self.tabs[i].search {
+                while let Ok(m) = sr.handle.rx.try_recv() {
+                    msgs.push(m);
+                }
+            }
+            let t = &mut self.tabs[i];
+            for m in msgs {
+                match m {
+                    search::Msg::Batch(v, sc) => {
+                        t.entries.extend(v);
+                        t.dirty = true;
+                        if let Some(sr) = &mut t.search {
+                            sr.scanned = sc;
+                        }
+                    }
+                    search::Msg::Done(sc, tr) => {
+                        if let Some(sr) = &mut t.search {
+                            sr.running = false;
+                            sr.scanned = sc;
+                            sr.truncated = tr;
+                        }
+                        t.dirty = true;
+                    }
+                }
+            }
+            if let Some(t0) = t.query_at {
+                if now - t0 > 0.25 {
+                    restart.push(i);
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                }
+            } else if t.search.is_some() && self.hidden != self.search_hidden {
+                restart.push(i);
+            }
+            if t.search.as_ref().map(|s| s.running).unwrap_or(false) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        }
+        for i in restart {
+            self.start_search(i, ctx);
+        }
 
         for i in 0..self.tabs.len() {
             let res = self.tabs[i].loading.as_ref().and_then(|rx| rx.try_recv().ok());
@@ -641,7 +866,7 @@ impl App {
             self.checked_at = now;
             let a = self.active;
             let t = &self.tabs[a];
-            if t.loading.is_none() && self.rename.is_none() {
+            if t.loading.is_none() && self.rename.is_none() && t.search.is_none() {
                 let m = std::fs::metadata(&t.path).and_then(|m| m.modified()).ok();
                 if m != t.mtime {
                     self.load(a, ctx);
@@ -658,6 +883,7 @@ impl App {
             match m {
                 ipc::Msg::Open(p) => self.acts.push(Act::Go(p)),
                 ipc::Msg::Tab(p) => self.acts.push(Act::NewTab(p)),
+                ipc::Msg::Pin(p) => self.acts.push(Act::TogglePin(vec![p])),
                 ipc::Msg::Theme => self.theme.force_reload(),
                 ipc::Msg::Focus => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
             }
@@ -689,9 +915,24 @@ impl App {
         let mut hidden = false;
         let mut search = false;
         let mut settings = false;
+        let mark_paths: Vec<PathBuf> = self.marks.iter().map(|m| m.path.clone()).collect();
         ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::COMMAND, Key::D) {
+                acts.push(Act::TogglePin(vec![]));
+            }
+            for (n, k) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].into_iter().enumerate() {
+                if i.consume_key(Modifiers::COMMAND, k) {
+                    if let Some(p) = mark_paths.get(n) {
+                        acts.push(Act::Go(p.clone()));
+                    }
+                }
+            }
             if i.consume_key(Modifiers::COMMAND, Key::Comma) {
                 settings = true;
+            }
+            let typed = i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if !t.trim().is_empty() && !t.chars().any(|c| c.is_control())));
+            if typed && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
+                search = true;
             }
             let c = Modifiers::COMMAND;
             let cs = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -815,6 +1056,10 @@ impl App {
                             self.settings_open = false;
                             continue;
                         }
+                        if self.t().search.is_some() {
+                            self.exit_search(self.active, ctx);
+                            continue;
+                        }
                         let t = self.tm();
                         if !t.filter.is_empty() {
                             t.filter.clear();
@@ -824,6 +1069,39 @@ impl App {
                         }
                     } else {
                         self.navigate(p, ctx);
+                    }
+                }
+                Act::TogglePin(v) => {
+                    let v = if v.is_empty() { vec![self.t().path.clone()] } else { v };
+                    self.toggle_pins(ctx, v);
+                }
+                Act::PinSelected => {
+                    let s = self.selected();
+                    self.toggle_pins(ctx, s);
+                }
+                Act::EditMark(i) => {
+                    if let Some(b) = self.marks.get(i) {
+                        self.mark_edit = Some(bookmarks_ui::MarkEdit { idx: i, name: b.name.clone(), glyph: b.glyph.clone(), color: b.color });
+                    }
+                }
+                Act::MarkMove(i, d) => {
+                    let j = i as i32 + d;
+                    if j >= 0 && (j as usize) < self.marks.len() {
+                        self.marks.swap(i, j as usize);
+                        self.save_marks();
+                    }
+                }
+                Act::MarkRemove(i) => {
+                    if i < self.marks.len() {
+                        self.marks.remove(i);
+                        self.save_marks();
+                    }
+                }
+                Act::ExitSearch => self.exit_search(self.active, ctx),
+                Act::Reveal(p) => {
+                    if let Some(par) = p.parent().map(|x| x.to_path_buf()) {
+                        self.pending = Some((p, false));
+                        self.go(par, true, ctx);
                     }
                 }
                 Act::NewTab(p) => {
@@ -913,6 +1191,26 @@ impl App {
                             self.clip = None;
                         }
                     }
+                }
+                Act::DropFiles(paths, dest, copy) => {
+                    if !dest.is_dir() {
+                        self.toast(ctx, format!("Not a folder: {}", dest.display()), true);
+                        continue;
+                    }
+                    if paths.iter().any(|p| p == &dest || dest.starts_with(p)) {
+                        self.toast(ctx, "Cannot drop a folder into itself", true);
+                        continue;
+                    }
+                    let mut seen = HashSet::new();
+                    let mut srcs: Vec<PathBuf> = paths.into_iter().filter(|p| seen.insert(p.clone())).collect();
+                    if !copy {
+                        srcs.retain(|p| p.parent() != Some(dest.as_path()));
+                    }
+                    if srcs.is_empty() {
+                        continue;
+                    }
+                    let op = if copy { Op::Copy } else { Op::Move };
+                    self.jobs.push(fsx::spawn_job(op, srcs, Some(dest), ctx.clone()));
                 }
                 Act::Trash => {
                     let s = self.selected();
@@ -1033,13 +1331,17 @@ impl App {
 
         let h = (ui.available_height() - 46.0).max(80.0);
         egui::ScrollArea::vertical().max_height(h).auto_shrink([false, false]).show(ui, |ui| {
-            self.side_section(ui, l, "Places");
-            let places: Vec<(String, PathBuf, &'static str, Option<(u64, u64)>)> =
-                self.places.iter().map(|p| (p.name.clone(), p.path.clone(), p.glyph, p.usage)).collect();
-            for (n, path, g, u) in places {
-                self.side_item(ui, l, g, &n, path, u);
+            self.ui_pinned(ui, l);
+            if self.cfg.show_places {
+                ui.add_space(10.0);
+                self.side_section(ui, l, "Places");
+                let places: Vec<(String, PathBuf, &'static str, Option<(u64, u64)>)> =
+                    self.places.iter().map(|p| (p.name.clone(), p.path.clone(), p.glyph, p.usage)).collect();
+                for (n, path, g, u) in places {
+                    self.side_item(ui, l, g, &n, path, u);
+                }
             }
-            if !self.mounts.is_empty() {
+            if self.cfg.show_devices && !self.mounts.is_empty() {
                 ui.add_space(10.0);
                 self.side_section(ui, l, "Devices");
                 let m: Vec<(String, PathBuf, &'static str, Option<(u64, u64)>)> =
@@ -1075,6 +1377,7 @@ impl App {
         let id = ui.id().with(("place", &path));
         let resp = ui.interact(rect, id, Sense::click());
         let active = self.t().path == path;
+        let drop = self.drop_hint(ui, &resp, &path);
         let hov = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.12);
         let sel = ui.ctx().animate_bool_with_time(id.with("s"), active, 0.18);
         paint_item_bg(ui, rect, l, hov, sel, 1.0);
@@ -1093,6 +1396,13 @@ impl App {
             let w = bar.width() * used.clamp(0.0, 1.0);
             let c = if used > 0.9 { l.p.danger } else { l.p.accent };
             p.rect_filled(Rect::from_min_size(bar.min, vec2(w, 3.0)), r, c);
+        }
+        if let Some(valid) = drop {
+            Self::paint_drop_hint(ui, rect, l, valid);
+        }
+        self.drop_rects.push((rect, path.clone()));
+        if let Some(p) = resp.dnd_release_payload::<DragFiles>() {
+            self.acts.push(Act::DropFiles(p.paths.clone(), path.clone(), p.copy));
         }
         if resp.clicked() {
             self.acts.push(Act::Go(path.clone()));
@@ -1168,7 +1478,7 @@ impl App {
             (!t.back.is_empty(), !t.fwd.is_empty(), t.path.parent().is_some())
         };
         let total = ui.available_width();
-        let addr_w = (total - 484.0).max(160.0);
+        let addr_w = (total - 534.0).max(160.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if icon_btn(ui, l, Ico::Back, can_back, false, "Back (Alt+←)").clicked() {
@@ -1187,18 +1497,23 @@ impl App {
             self.ui_addr(ui, l, addr_w);
             ui.add_space(6.0);
 
-            // search
-            let (rect, _) = ui.allocate_exact_size(vec2(200.0, 36.0), Sense::hover());
+            // search (recursive, like Nautilus)
+            let (rect, _) = ui.allocate_exact_size(vec2(210.0, 36.0), Sense::hover());
             let a = self.active;
             let sid = Id::new("search_box");
             let focused = ui.memory(|m| m.has_focus(sid));
-            let ring = ui.ctx().animate_bool_with_time(sid.with("r"), focused, 0.15);
+            let active_search = self.tabs[a].search.is_some();
+            let ring = ui.ctx().animate_bool_with_time(sid.with("r"), focused || active_search, 0.15);
             paint_field(ui, rect, l, ring);
-            icons::glyph(ui.painter(), rect.left_center() + vec2(16.0, 0.0), Ico::Search, l.p.dim, 15.0);
+            icons::glyph(ui.painter(), rect.left_center() + vec2(16.0, 0.0), Ico::Search, if active_search { l.p.accent } else { l.p.dim }, 15.0);
             let inner = Rect::from_min_max(rect.min + vec2(32.0, 0.0), rect.max - vec2(8.0, 0.0));
+            if self.focus_search {
+                ui.memory_mut(|m| m.request_focus(sid));
+                self.focus_search = false;
+            }
             let r = ui.put(
                 inner,
-                egui::TextEdit::singleline(&mut self.tabs[a].filter)
+                egui::TextEdit::singleline(&mut self.tabs[a].query)
                     .id(sid)
                     .frame(false)
                     .hint_text(egui::RichText::new("Search").color(l.p.dim))
@@ -1207,11 +1522,16 @@ impl App {
                     .desired_width(inner.width()),
             );
             if r.changed() {
-                self.tabs[a].dirty = true;
+                let now = ui.input(|i| i.time);
+                let empty = self.tabs[a].query.trim().is_empty();
+                self.tabs[a].query_at = Some(if empty { 0.0 } else { now });
             }
-            if self.focus_search {
-                r.request_focus();
-                self.focus_search = false;
+            if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.acts.push(Act::ExitSearch);
+                ui.memory_mut(|m| m.surrender_focus(sid));
+            }
+            if icon_btn(ui, l, Ico::Filter, true, self.search_open, "Search filters").clicked() {
+                self.search_open = !self.search_open;
             }
 
             let view_ico = if self.view == View::List { Ico::Grid } else { Ico::List };
@@ -1265,7 +1585,18 @@ impl App {
         let editing = self.addr.is_some();
         let ring = ui.ctx().animate_bool_with_time(Id::new("addr_ring"), editing, 0.15);
         paint_field(ui, rect, l, ring);
-        let inner = rect.shrink2(vec2(8.0, 0.0));
+        let cur = self.t().path.clone();
+        let pinned = self.is_pinned(&cur);
+        let star = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(28.0, 28.0));
+        let sresp = ui.interact(star, Id::new("addr_star"), Sense::click());
+        let sh = ui.ctx().animate_bool_with_time(Id::new("addr_star_h"), sresp.hovered(), 0.1);
+        let sp = ui.ctx().animate_bool_with_time(Id::new("addr_star_p"), pinned, 0.2);
+        let scol = mix(mix(l.p.dim, l.p.text, sh), l.p.accent, sp);
+        icons::glyph(ui.painter(), star.center(), if pinned { Ico::StarFilled } else { Ico::Star }, scol, 17.0);
+        if sresp.on_hover_text(if pinned { "Unpin this folder (Ctrl+D)" } else { "Pin this folder (Ctrl+D)" }).clicked() {
+            self.acts.push(Act::TogglePin(vec![cur]));
+        }
+        let inner = Rect::from_min_max(rect.min + vec2(8.0, 0.0), rect.max - vec2(36.0, 0.0));
         if editing {
             self.addr_edit(ui, l, inner, rect);
         } else {
@@ -1335,7 +1666,7 @@ impl App {
                 x += 14.0;
             }
         }
-        let rest = Rect::from_min_max(pos2(x, rect.top()), rect.right_bottom());
+        let rest = Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right() - 36.0, rect.bottom()));
         if rest.width() > 4.0 {
             let resp = ui.interact(rest, Id::new("addr_rest"), Sense::click());
             if resp.clicked() {
@@ -1425,6 +1756,56 @@ impl App {
         }
     }
 
+    fn ui_searchbar(&mut self, ui: &mut Ui, l: &Look) {
+        let a = self.active;
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            tag(ui, l, "Search in");
+            for (sc, name) in [(Scope::Here, "This folder"), (Scope::Home, "Home"), (Scope::Computer, "Computer")] {
+                if chip(ui, l, "scope", name, self.scope == sc) {
+                    self.scope = sc;
+                    changed = true;
+                }
+            }
+            ui.add_space(10.0);
+            if chip(ui, l, "contents", "File contents", self.s_contents) {
+                self.s_contents = !self.s_contents;
+                changed = true;
+            }
+            ui.end_row();
+            tag(ui, l, "Type");
+            let kinds: [(&str, Option<Kind>); 9] = [
+                ("Any", None),
+                ("Folders", Some(Kind::Folder)),
+                ("Images", Some(Kind::Image)),
+                ("Audio", Some(Kind::Audio)),
+                ("Video", Some(Kind::Video)),
+                ("Documents", Some(Kind::Doc)),
+                ("PDF", Some(Kind::Pdf)),
+                ("Archives", Some(Kind::Archive)),
+                ("Code", Some(Kind::Code)),
+            ];
+            for (name, k) in kinds {
+                if chip(ui, l, "kind", name, self.s_kind == k) {
+                    self.s_kind = k;
+                    changed = true;
+                }
+            }
+            ui.end_row();
+            tag(ui, l, "Modified");
+            for age in Age::ALL {
+                if chip(ui, l, "age", age.name(), self.s_age == age) {
+                    self.s_age = age;
+                    changed = true;
+                }
+            }
+        });
+        if changed {
+            self.tabs[a].query_at = Some(0.0);
+        }
+    }
+
     fn ui_status(&mut self, ui: &mut Ui, l: &Look) {
         let t = self.t();
         let n = t.vis.len();
@@ -1435,6 +1816,13 @@ impl App {
             if size > 0 {
                 s += &format!(" ({})", fsx::fmt_size(size));
             }
+        }
+        if let Some(sr) = &t.search {
+            s = if sr.running {
+                format!("Searching…  {n} found  ·  {} scanned", sr.scanned)
+            } else {
+                format!("{n} result{}  ·  {} scanned{}", if n == 1 { "" } else { "s" }, sr.scanned, if sr.truncated { "  ·  first 5000 shown" } else { "" })
+            };
         }
         let free = fsx::disk_usage(&t.path).map(|(_, f)| format!("{} free", fsx::fmt_size(f)));
         let rect = ui.max_rect();
@@ -1460,9 +1848,72 @@ impl App {
 
     // --------------------------------------------------------------- files
 
+    fn drop_hint(&self, ui: &Ui, resp: &Response, dest: &Path) -> Option<bool> {
+        let internal = resp.dnd_hover_payload::<DragFiles>();
+        let external = ui.input(|i| !i.raw.hovered_files.is_empty());
+        if internal.is_none() && (!external || !resp.contains_pointer()) {
+            return None;
+        }
+        if !dest.is_dir() {
+            return None;
+        }
+        let valid = internal.map(|p| p.paths.iter().all(|s| s != dest && !dest.starts_with(s))).unwrap_or(true);
+        Some(valid)
+    }
+
+    fn paint_drop_hint(ui: &Ui, rect: Rect, l: &Look, valid: bool) {
+        let c = if valid { l.p.accent } else { l.p.danger };
+        let r = rect.shrink(1.0);
+        let p = ui.painter();
+        p.rect_filled(r, l.cr(), c.gamma_multiply(0.10));
+        p.rect_stroke(r, l.cr(), Stroke::new(1.5, c), StrokeKind::Inside);
+    }
+
+    /// When a file drag leaves the window, hand it to the compositor so other
+    /// applications (browser, chat, file managers, ...) can accept the files.
+    fn drag_out(&mut self, ctx: &Context, l: &Look) {
+        let Some(p) = egui::DragAndDrop::payload::<DragFiles>(ctx) else {
+            self.ext_drag = false;
+            return;
+        };
+        if self.ext_drag || self.dnd.is_none() {
+            return;
+        }
+        let (pos, screen, down) = ctx.input(|i| (i.pointer.latest_pos(), i.screen_rect(), i.pointer.primary_down()));
+        let outside = pos.map(|q| !screen.shrink(1.0).contains(q)).unwrap_or(true);
+        if !(down && outside) {
+            return;
+        }
+        let a = l.p.accent;
+        if let Some(d) = &self.dnd {
+            d.start(p.paths.clone(), [a.r(), a.g(), a.b()]);
+        }
+        self.ext_drag = true;
+        // The compositor now owns the pointer grab, so egui will never see the
+        // button release: synthesize it and drop the in-window drag state.
+        self.release_at = Some(pos.unwrap_or(pos2(-16.0, -16.0)));
+        egui::DragAndDrop::clear_payload(ctx);
+        ctx.request_repaint();
+    }
+
+    fn drag_ghost(&self, ctx: &Context, l: &Look) {
+        let Some(p) = egui::DragAndDrop::payload::<DragFiles>(ctx) else { return };
+        let Some(pos) = ctx.pointer_interact_pos() else { return };
+        let text = l.caps(&format!("{}  {}", p.paths.len(), if p.copy { "copy" } else { "move" }));
+        let galley = ctx.fonts(|f| f.layout_no_wrap(text, l.label(12.0), l.p.text));
+        let pad = vec2(20.0, 10.0);
+        let rect = Rect::from_min_size(pos + vec2(16.0, 16.0), galley.size() + pad);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("drag_ghost")));
+        painter.rect_filled(rect, l.cr(), l.p.surface);
+        painter.rect_stroke(rect, l.cr(), Stroke::new(1.0, l.p.accent), StrokeKind::Inside);
+        painter.galley(rect.min + pad * 0.5, galley, l.p.text);
+    }
+
     fn ui_files(&mut self, ui: &mut Ui, l: &Look) {
         let now = ui.ctx().input(|i| i.time);
         let a = self.active;
+        self.searching = self.tabs[a].search.is_some();
+        self.search_base = self.tabs[a].path.clone();
         if self.view == View::List {
             self.list_header(ui, l);
         }
@@ -1475,6 +1926,19 @@ impl App {
         }
         bg.context_menu(|ui| self.bg_menu(ui));
 
+        if let Some(sr) = &self.tabs[a].search {
+            if sr.running {
+                let w = area.width() * 0.28;
+                let ph = ((now * 0.8) % 1.0) as f32;
+                let x = area.left() + (area.width() + w) * ph - w;
+                let r = Rect::from_min_max(pos2(x.max(area.left()), area.top()), pos2((x + w).min(area.right()), area.top() + 2.0));
+                if r.width() > 0.0 {
+                    ui.painter().rect_filled(r, 0.0, l.p.accent);
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            }
+        }
+
         let n = self.tabs[a].vis.len();
         if n == 0 {
             let t = &self.tabs[a];
@@ -1483,6 +1947,13 @@ impl App {
                 (format!("Loading{}", ".".repeat(dots)), l.p.dim)
             } else if let Some(e) = &t.error {
                 (e.clone(), l.p.danger)
+            } else if let Some(sr) = &t.search {
+                if sr.running {
+                    let dots = ((now * 3.0) as usize) % 4;
+                    (format!("Searching{}", ".".repeat(dots)), l.p.dim)
+                } else {
+                    ("No results".to_owned(), l.p.dim)
+                }
             } else if !t.filter.is_empty() {
                 ("No matches".to_owned(), l.p.dim)
             } else {
@@ -1585,6 +2056,16 @@ impl App {
         let id = ui.id().with(("row", &e.path));
         let resp = ui.interact(rect, id, Sense::click_and_drag());
         let selected = self.tabs[a].sel.contains(&e.path);
+        if resp.drag_started() {
+            if !selected {
+                self.select_only(pos);
+            }
+            resp.dnd_set_drag_payload(DragFiles {
+                paths: self.selected(),
+                copy: ui.input(|i| i.modifiers.command),
+            });
+        }
+        let drop = self.drop_hint(ui, &resp, &e.path);
         let hov = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.12);
         let sel = ui.ctx().animate_bool_with_time(id.with("s"), selected, 0.14);
         let alpha = self.fade(now, a, pos.min(26) as f32 * 0.014, 0.2);
@@ -1627,6 +2108,16 @@ impl App {
         } else {
             let label = if e.is_link { format!("{}  ⇢", e.name) } else { e.name.clone() };
             text_at(ui, clip, pos2(name_x, rect_s.center().y), Align2::LEFT_CENTER, &label, l.font(14.0), tc);
+            if self.searching {
+                let loc = loc_label(e.path.parent().unwrap_or(Path::new("/")), &self.search_base);
+                if !loc.is_empty() {
+                    let gw = ui.painter().layout_no_wrap(label.clone(), l.font(14.0), tc).size().x;
+                    let x = name_x + gw + 14.0;
+                    if x < c.name_max - 24.0 {
+                        text_at(ui, clip, pos2(x, rect_s.center().y), Align2::LEFT_CENTER, &loc, l.label(12.0), dc.gamma_multiply(0.75));
+                    }
+                }
+            }
         }
         let sf = l.label(12.5);
         if let Some(x) = c.size_r {
@@ -1641,6 +2132,15 @@ impl App {
             let k = if e.is_dir || e.ext.is_empty() { e.kind.name().to_owned() } else { e.ext.to_uppercase() };
             text_at(ui, rect_s, pos2(x, rect_s.center().y), Align2::LEFT_CENTER, &l.caps(&k), sf, dc);
         }
+        if let Some(valid) = drop {
+            Self::paint_drop_hint(ui, rect, l, valid);
+        }
+        if e.is_dir {
+            self.drop_rects.push((rect, e.path.clone()));
+            if let Some(p) = resp.dnd_release_payload::<DragFiles>() {
+                self.acts.push(Act::DropFiles(p.paths.clone(), e.path.clone(), p.copy));
+            }
+        }
         self.entry_interact(ui, &resp, pos, &e, selected);
     }
 
@@ -1650,6 +2150,16 @@ impl App {
         let id = ui.id().with(("cell", &e.path));
         let resp = ui.interact(cell, id, Sense::click_and_drag());
         let selected = self.tabs[a].sel.contains(&e.path);
+        if resp.drag_started() {
+            if !selected {
+                self.select_only(pos);
+            }
+            resp.dnd_set_drag_payload(DragFiles {
+                paths: self.selected(),
+                copy: ui.input(|i| i.modifiers.command),
+            });
+        }
+        let drop = self.drop_hint(ui, &resp, &e.path);
         let hov = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.12);
         let sel = ui.ctx().animate_bool_with_time(id.with("s"), selected, 0.14);
         let alpha = self.fade(now, a, (pos % 40) as f32 * 0.012, 0.22);
@@ -1719,7 +2229,19 @@ impl App {
             let gp = pos2(cell_s.center().x, ty);
             ui.painter().with_clip_rect(cell_s).galley(gp, g, col);
         }
+        if let Some(valid) = drop {
+            Self::paint_drop_hint(ui, cell, l, valid);
+        }
+        if e.is_dir {
+            self.drop_rects.push((cell, e.path.clone()));
+            if let Some(p) = resp.dnd_release_payload::<DragFiles>() {
+                self.acts.push(Act::DropFiles(p.paths.clone(), e.path.clone(), p.copy));
+            }
+        }
         self.entry_interact(ui, &resp, pos, &e, selected);
+        if self.searching {
+            let _ = resp.on_hover_text(e.path.display().to_string());
+        }
     }
 
     fn entry_interact(&mut self, ui: &mut Ui, resp: &Response, pos: usize, e: &Entry, selected: bool) {
@@ -1754,6 +2276,9 @@ impl App {
         };
         let mut v: Vec<Act> = vec![];
         act(ui, "Open", Act::Open(e.path.clone()), &mut v);
+        if self.searching {
+            act(ui, "Open containing folder", Act::Reveal(e.path.clone()), &mut v);
+        }
         if e.is_dir {
             act(ui, "Open in new tab", Act::NewTab(e.path.clone()), &mut v);
         }
@@ -1765,6 +2290,8 @@ impl App {
         }
         ui.separator();
         act(ui, "Rename", Act::Rename(e.path.clone()), &mut v);
+        let pinned = self.is_pinned(&e.path);
+        act(ui, if pinned { "Unpin from sidebar" } else { "Pin to sidebar" }, Act::PinSelected, &mut v);
         act(ui, "Move to trash", Act::Trash, &mut v);
         act(ui, "Delete permanently", Act::DeleteAsk, &mut v);
         ui.separator();
@@ -1794,6 +2321,8 @@ impl App {
         }
         ui.separator();
         item(ui, "Open in new tab", Act::NewTab(self.t().path.clone()), true, &mut v);
+        let pinned = self.is_pinned(&self.t().path.clone());
+        item(ui, if pinned { "Unpin this folder" } else { "Pin this folder" }, Act::TogglePin(vec![]), true, &mut v);
         item(ui, "Properties", Act::Props, true, &mut v);
         self.acts.extend(v);
     }
@@ -1801,6 +2330,7 @@ impl App {
     // ------------------------------------------------------------ overlays
 
     fn ui_overlays(&mut self, ctx: &Context, l: &Look) {
+        self.ui_mark_dialog(ctx, l);
         // dialogs
         if let Some(d) = self.dialog.take() {
             let mut keep = true;
@@ -1949,11 +2479,19 @@ fn setup_fonts(ctx: &Context, ui_font: &str, mono_font: &str) {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut egui::RawInput) {
+        if let Some(pos) = self.release_at.take() {
+            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+            raw.events.push(egui::Event::PointerGone);
+        }
+    }
+
     fn update(&mut self, ctx: &Context, _f: &mut eframe::Frame) {
         self.theme.tick(ctx);
         let l = self.theme.look();
         self.poll(ctx);
         self.handle_keys(ctx);
+        self.drop_rects.clear();
         let p = l.p;
 
         egui::SidePanel::left("side")
@@ -1963,12 +2501,29 @@ impl eframe::App for App {
             .show(ctx, |ui| self.ui_sidebar(ui, &l));
         egui::TopBottomPanel::top("tabs").exact_height(44.0).frame(Frame::new().fill(p.surface).inner_margin(Margin::symmetric(10, 6))).show(ctx, |ui| self.ui_tabs(ui, &l));
         egui::TopBottomPanel::top("toolbar").exact_height(54.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(12, 9))).show(ctx, |ui| self.ui_toolbar(ui, &l));
+        let show_sb = self.search_open || self.t().search.is_some();
+        egui::TopBottomPanel::top("searchbar")
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 8 }))
+            .show_animated(ctx, show_sb, |ui| self.ui_searchbar(ui, &l));
         egui::TopBottomPanel::bottom("status").exact_height(32.0).frame(Frame::new().fill(p.surface)).show(ctx, |ui| self.ui_status(ui, &l));
         let side_frame = Frame::new().fill(p.surface).inner_margin(Margin::symmetric(16, 12)).stroke(Stroke::new(1.0, p.outline));
         egui::SidePanel::right("settings").exact_width(352.0).resizable(false).frame(side_frame).show_animated(ctx, self.settings_open, |ui| self.ui_settings(ui, &l));
         egui::CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(8, 0))).show(ctx, |ui| self.ui_files(ui, &l));
 
+        // Files dropped from other applications always copy into the folder under
+        // the pointer, or into the current folder when the background is targeted.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() {
+            let pos = ctx.input(|i| i.pointer.interact_pos());
+            let dest = pos
+                .and_then(|pos| self.drop_rects.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, p)| p.clone()))
+                .unwrap_or_else(|| self.t().path.clone());
+            self.acts.push(Act::DropFiles(dropped, dest, true));
+        }
+
+        self.drag_out(ctx, &l);
         self.ui_overlays(ctx, &l);
+        self.drag_ghost(ctx, &l);
         self.run_acts(ctx);
         if self.cfg_changed {
             self.cfg_changed = false;
@@ -1978,6 +2533,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stop the Wayland worker while the display is still alive.
+        self.dnd = None;
         self.cfg.save();
     }
 }

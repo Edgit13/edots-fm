@@ -3,6 +3,7 @@
 //! Socket: `$XDG_RUNTIME_DIR/edots-fm.sock`, one text command per line:
 //!   open <path>   navigate the current tab
 //!   tab <path>    open <path> in a new tab
+//!   pin <path>    pin / unpin a folder or file in the sidebar
 //!   theme         re-read the Edots theme now
 //!   focus         raise the window
 //! Example: `echo "tab $HOME/Downloads" | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/edots-fm.sock`
@@ -19,6 +20,7 @@ use std::{
 pub enum Msg {
     Open(PathBuf),
     Tab(PathBuf),
+    Pin(PathBuf),
     Theme,
     Focus,
 }
@@ -49,6 +51,7 @@ pub fn listen(ctx: egui::Context) -> Receiver<Msg> {
                     let m = match cmd {
                         "open" => Msg::Open(PathBuf::from(arg)),
                         "tab" => Msg::Tab(PathBuf::from(arg)),
+                        "pin" => Msg::Pin(PathBuf::from(arg)),
                         "theme" => Msg::Theme,
                         "focus" => Msg::Focus,
                         _ => continue,

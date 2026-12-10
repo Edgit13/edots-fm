@@ -127,6 +127,9 @@ pub enum Ico {
     Sort,
     Chevron,
     Gear,
+    Filter,
+    Star,
+    StarFilled,
 }
 
 pub fn glyph(p: &Painter, c: egui::Pos2, ico: Ico, col: Color32, s: f32) {
@@ -195,6 +198,34 @@ pub fn glyph(p: &Painter, c: egui::Pos2, ico: Ico, col: Color32, s: f32) {
         Ico::Search => {
             p.circle_stroke(c + vec2(-0.08 * s, -0.08 * s), 0.34 * s, st);
             line(vec![c + vec2(0.17 * s, 0.17 * s), c + vec2(0.5 * s, 0.5 * s)]);
+        }
+        Ico::Star | Ico::StarFilled => {
+            let pts: Vec<_> = (0..10)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                    let r = if i % 2 == 0 { 0.52 * s } else { 0.22 * s };
+                    c + vec2(a.cos(), a.sin()) * r + vec2(0.0, 0.03 * s)
+                })
+                .collect();
+            if ico == Ico::StarFilled {
+                p.add(Shape::convex_polygon(pts.clone(), col, Stroke::new(1.2, col)));
+            } else {
+                let mut closed = pts;
+                closed.push(closed[0]);
+                p.add(Shape::line(closed, Stroke::new(1.5, col)));
+            }
+        }
+        Ico::Filter => {
+            let pts = vec![
+                c + vec2(-0.5 * s, -0.4 * s),
+                c + vec2(0.5 * s, -0.4 * s),
+                c + vec2(0.1 * s, 0.05 * s),
+                c + vec2(0.1 * s, 0.5 * s),
+                c + vec2(-0.1 * s, 0.35 * s),
+                c + vec2(-0.1 * s, 0.05 * s),
+                c + vec2(-0.5 * s, -0.4 * s),
+            ];
+            p.add(Shape::line(pts, st));
         }
         Ico::Gear => {
             p.circle_stroke(c, 0.2 * s, st);

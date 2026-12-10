@@ -1,8 +1,11 @@
 mod app;
+mod bookmarks;
 mod config;
+mod dnd_out;
 mod fsx;
 mod icons;
 mod ipc;
+mod search;
 mod theme;
 mod thumbs;
 

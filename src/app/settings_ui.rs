@@ -14,13 +14,13 @@ fn section(ui: &mut Ui, l: &Look, title: &str) {
     ui.add_space(8.0);
 }
 
-fn caption(ui: &mut Ui, l: &Look, text: &str) {
+pub(super) fn caption(ui: &mut Ui, l: &Look, text: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     let a = if ui.is_enabled() { 1.0 } else { 0.5 };
     ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, l.font(13.0), l.p.dim.gamma_multiply(a));
 }
 
-fn hint(ui: &mut Ui, l: &Look, text: &str, col: Color32) {
+pub(super) fn hint(ui: &mut Ui, l: &Look, text: &str, col: Color32) {
     let g = ui.painter().layout(text.to_owned(), l.font(12.0), col, ui.available_width());
     let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
     ui.painter().galley(r.min, g, col);
@@ -70,7 +70,7 @@ fn segmented(ui: &mut Ui, l: &Look, id: &str, labels: &[&str], cur: usize) -> Op
     out
 }
 
-fn switch_row(ui: &mut Ui, l: &Look, id: &str, title: &str, sub: &str, v: &mut bool) {
+pub(super) fn switch_row(ui: &mut Ui, l: &Look, id: &str, title: &str, sub: &str, v: &mut bool) {
     let enabled = ui.is_enabled();
     let h = if sub.is_empty() { 36.0 } else { 46.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
@@ -102,7 +102,7 @@ fn switch_row(ui: &mut Ui, l: &Look, id: &str, title: &str, sub: &str, v: &mut b
     }
 }
 
-fn text_field(ui: &mut Ui, l: &Look, id: &str, buf: &mut String, hint_text: &str) -> Response {
+pub(super) fn text_field(ui: &mut Ui, l: &Look, id: &str, buf: &mut String, hint_text: &str) -> Response {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     let fid = Id::new(("tf", id));
     let focus = ui.memory(|m| m.has_focus(fid));
@@ -116,7 +116,7 @@ fn text_field(ui: &mut Ui, l: &Look, id: &str, buf: &mut String, hint_text: &str
     )
 }
 
-fn button(ui: &mut Ui, l: &Look, label: &str, danger: bool) -> bool {
+pub(super) fn button(ui: &mut Ui, l: &Look, label: &str, danger: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
     let col = if danger { l.p.danger } else { l.p.text };
@@ -130,7 +130,7 @@ fn button(ui: &mut Ui, l: &Look, label: &str, danger: bool) -> bool {
     resp.clicked()
 }
 
-const SWATCHES: [u32; 8] = [0x4faf87, 0xe0703a, 0x9b7be0, 0x4f9be0, 0xe06a9a, 0xe0b03a, 0xd71921, 0xcfcfcf];
+pub(super) const SWATCHES: [u32; 8] = [0x4faf87, 0xe0703a, 0x9b7be0, 0x4f9be0, 0xe06a9a, 0xe0b03a, 0xd71921, 0xcfcfcf];
 
 impl App {
     pub(super) fn ui_settings(&mut self, ui: &mut Ui, l: &Look) {
@@ -314,6 +314,12 @@ impl App {
                     hint(ui, l, "This folder does not exist.", l.p.danger);
                 }
             }
+
+            // ------------------------------------------------ sidebar
+            section(ui, l, "Sidebar");
+            switch_row(ui, l, "places", "Show default places", "Home, Documents, Downloads, Trash…", &mut self.cfg.show_places);
+            switch_row(ui, l, "devices", "Show devices", "Mounted drives with usage bar", &mut self.cfg.show_devices);
+            hint(ui, l, "Pin folders and files with Ctrl+D, the star in the address bar, or the right-click menu. Right-click a pin to rename, recolor, reorder.", l.p.dim);
 
             // ------------------------------------------------ fonts
             section(ui, l, "Fonts");

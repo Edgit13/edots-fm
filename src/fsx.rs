@@ -45,7 +45,7 @@ impl Kind {
     }
 }
 
-fn kind_of(ext: &str) -> Kind {
+pub fn kind_of(ext: &str) -> Kind {
     match ext {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "ico" | "tiff" | "heic" => Kind::Image,
         "mp3" | "flac" | "ogg" | "wav" | "m4a" | "opus" | "aac" => Kind::Audio,
@@ -72,32 +72,32 @@ pub struct Entry {
     pub kind: Kind,
 }
 
+pub fn make_entry(e: &fs::DirEntry) -> Entry {
+    let name = e.file_name().to_string_lossy().into_owned();
+    let p = e.path();
+    let is_link = e.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+    let md = if is_link { fs::metadata(&p).ok() } else { e.metadata().ok() };
+    let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+    let ext = if is_dir { String::new() } else { p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default() };
+    let kind = if is_dir { Kind::Folder } else { kind_of(&ext) };
+    Entry {
+        hidden: name.starts_with('.'),
+        name,
+        path: p,
+        is_dir,
+        is_link,
+        size: md.as_ref().map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0),
+        modified: md.and_then(|m| m.modified().ok()),
+        ext,
+        kind,
+    }
+}
+
 pub fn read_dir(path: &Path) -> io::Result<Vec<Entry>> {
     let mut v = Vec::new();
     for e in fs::read_dir(path)? {
         let Ok(e) = e else { continue };
-        let name = e.file_name().to_string_lossy().into_owned();
-        let p = e.path();
-        let is_link = e.file_type().map(|t| t.is_symlink()).unwrap_or(false);
-        let md = if is_link { fs::metadata(&p).ok() } else { e.metadata().ok() };
-        let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let ext = if is_dir {
-            String::new()
-        } else {
-            p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default()
-        };
-        let kind = if is_dir { Kind::Folder } else { kind_of(&ext) };
-        v.push(Entry {
-            hidden: name.starts_with('.'),
-            name,
-            path: p,
-            is_dir,
-            is_link,
-            size: md.as_ref().map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0),
-            modified: md.and_then(|m| m.modified().ok()),
-            ext,
-            kind,
-        });
+        v.push(make_entry(&e));
     }
     Ok(v)
 }

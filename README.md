@@ -1,111 +1,38 @@
 # Edots Files
 
-**A fast, theme-aware file manager for the Edots desktop.**
-Rust + egui, no GTK, no Qt, and no second design system: it reads the same
-`theme.json` / `colors.json` files as the Quickshell bar and follows the shell
-live.
+Rust + egui (glow) file manager. Follows the Edots shell theme live.
 
-[![Rust](https://img.shields.io/badge/Rust-2021-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![egui](https://img.shields.io/badge/UI-egui%20%2F%20eframe-6B4EBA?style=flat-square)](https://github.com/emilk/egui)
-[![License](https://img.shields.io/badge/License-MIT-000000?style=flat-square)](LICENSE)
-[![Edots](https://img.shields.io/badge/Part%20of-Edots-E01B24?style=flat-square)](https://github.com/Edgit13/Dotfiles)
+    cargo build --release
+    install -Dm755 target/release/edots-fm ~/.local/bin/edots-fm
 
-<img src="assets/screenshot.png" alt="Edots Files showing the Wallpapers folder with thumbnails" width="100%">
+Settings: gear in the sidebar or Ctrl+, — stored in ~/.config/edots-fm/settings.json.
+Theme source: Auto (follow Edots if its config exists, else standalone) / Edots / Standalone.
+Standalone: pick design, mode, accent color, corner radius, UI scale, animation speed, fonts, view/sort/start folder.
 
-Edots Files is a native file manager for Wayland and X11 desktops. It keeps the
-shell's **Material 3**, **Nothing** and **Linear** languages rather than shipping
-a fourth look, and switches between them as soon as `theme.json` changes. On a
-machine without Edots it also works standalone, with its own design and accent
-picker.
+Theme sync with Edots (polled once/second by mtime, cross-faded):
+- design / mode / uiScale / animationSpeed: any JSON in ~/.config/quickshell/config (or ~/.config/quickshell)
+- colors.json (Material), colors-linear.json (Linear); Nothing uses its fixed palette
 
-## Features
+Keys: Ctrl+L address, Ctrl+F search, Ctrl+H hidden, Ctrl+T/W tabs, Ctrl+C/X/V, Del trash,
+Shift+Del delete, F2 rename, F5 refresh, Ctrl+Shift+N new folder, Alt+←/→/↑, arrows, Enter.
+Drag out: drag files past the window edge to hand them to other apps (browser upload areas, chats,
+other file managers) as real file drops (text/uri-list). Wayland only; on X11 it is disabled.
+Middle-click: folder/place -> new tab, tab -> close.
+Drag and drop: drag the selection onto a folder card/row or a sidebar place to move it;
+hold Ctrl to copy. Files dropped from another app are copied into the folder under the
+pointer, or into the current folder when the background is targeted.
 
-| | |
-|---|---|
-| 🎨 **Follows the shell** | Reads `~/.config/quickshell/config/theme.json` and `colors.json` (or `colors-linear.json`) once a second, cross-fades the palette, and keeps the design, mode, UI scale and animation speed in sync. |
-| 🗂 **Tabs and places** | Tabs with middle-click close, a places sidebar, back/forward/up history, in-folder search, hidden files and a details/list/grid switch. |
-| 🖼 **Thumbnails** | PNG, JPEG, WebP and GIF previews from the `image` crate, loaded off the UI thread. |
-| ⌨️ **Keyboard first** | Address bar, search, tabs, copy/cut/paste, trash and permanent delete, rename, new folder, refresh and history — all with familiar shortcuts. |
-| 🪟 **Single instance** | `edots-fm <path>` forwards the path over a Unix socket and opens a tab in the running window. Middle-click a folder or place to open it in a new tab. |
-| 🎛 **Settings inside** | A gear in the sidebar (`Ctrl+,`) for theme source, design, mode, accent, corner radius, UI scale, animation speed, fonts, view, sorting and the start folder. |
-| 🧪 **Standalone mode** | Auto / Edots / Standalone theme sources; standalone mode has its own palette and persists to `~/.config/edots-fm/settings.json`. |
+IPC: $XDG_RUNTIME_DIR/edots-fm.sock — lines: `open <path>`, `tab <path>`, `theme`, `focus`.
+`edots-fm <path>` while running opens a tab in the existing window.
+Needs: xdg-open. Optional fonts: Google Sans Flex / IBM Plex Sans, JetBrains Mono.
 
-## Build and run
+Search (Nautilus-style): just start typing or press Ctrl+F — recursive, live, runs in a background thread.
+Filters (funnel button): scope (This folder / Home / Computer), file contents, type, modified.
+A type/date filter alone lists everything of that kind. Esc leaves search. Right-click a result ->
+"Open containing folder". Several words = all must appear in the name.
 
-```sh
-git clone https://github.com/Edgit13/edots-fm
-cd edots-fm
-
-cargo build --release
-./target/release/edots-fm            # opens your home folder
-./target/release/edots-fm ~/Pictures # opens a folder
-```
-
-Requirements: Rust stable (2021 edition), Wayland or X11, and `xdg-open` for
-"open with". Optional fonts: Google Sans Flex / IBM Plex Sans and JetBrains Mono.
-
-## Install
-
-```sh
-./install.sh
-```
-
-The script builds the release binary and installs:
-
-```text
-~/.local/bin/edots-fm
-~/.local/share/applications/edots-fm.desktop
-~/.local/share/icons/hicolor/scalable/apps/edots-fm.svg
-```
-
-Make sure `~/.local/bin` is on `PATH`, then launch **Edots Files** from the app
-launcher or run `edots-fm`.
-
-## Keyboard
-
-| Key | Action |
-|---|---|
-| `Ctrl+L` | Address bar |
-| `Ctrl+F` | Search the current folder |
-| `Ctrl+H` | Hidden files |
-| `Ctrl+T` / `Ctrl+W` | New tab / close tab |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste |
-| `Del` / `Shift+Del` | Move to trash / delete permanently |
-| `F2` / `F5` | Rename / refresh |
-| `Ctrl+Shift+N` | New folder |
-| `Alt+←` / `Alt+→` / `Alt+↑` | Back / forward / up |
-| `Ctrl+,` | Settings |
-
-## Theme sync
-
-Auto mode uses Edots when its config exists, otherwise standalone. The Edots
-source reads:
-
-```text
-~/.config/quickshell/config/theme.json     design · mode · uiScale · animationSpeed
-~/.config/quickshell/config/colors.json    Material palette
-~/.config/quickshell/config/colors-linear.json  Linear palette
-```
-
-Nothing keeps its fixed black/white/red palette. If the files disappear the app
-falls back to its own settings instead of breaking.
-
-## IPC
-
-`$XDG_RUNTIME_DIR/edots-fm.sock` accepts one command per line:
-
-```text
-open <path>     open a path in the current window
-tab <path>      open a path in a new tab
-theme           re-read the shell theme now
-focus           raise the existing window
-```
-
-`edots-fm <path>` uses the same socket, so it never starts a second window.
-
-## License
-
-MIT © 2026 Nook. See [LICENSE](LICENSE).
-
-Edots Files is part of the [Edots](https://github.com/Edgit13/Dotfiles)
-desktop. The shell, installer and plugins live in their own repositories.
+Pinned (bookmarks, ~/.config/edots-fm/bookmarks.json): folders AND files.
+Pin: Ctrl+D, the star in the address bar, or right-click -> "Pin to sidebar". Ctrl+1..9 jump to a pin.
+On a pin: click = open, middle-click = new tab, drag = reorder, right-click = Edit (name, icon, color),
+move up/down, remove, copy path. Missing paths are dimmed. IPC: `pin <path>` toggles a pin.
+Settings -> Sidebar: hide default places / devices to keep only your pins.

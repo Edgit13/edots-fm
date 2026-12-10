@@ -48,6 +48,8 @@ pub struct Settings {
     pub start: Start,
     pub start_path: String,
     pub last_dir: String,
+    pub show_places: bool,
+    pub show_devices: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +73,8 @@ impl Default for Settings {
             start: Start::Home,
             start_path: String::new(),
             last_dir: String::new(),
+            show_places: true,
+            show_devices: true,
         }
     }
 }
@@ -140,6 +144,8 @@ impl Settings {
         }
         c.start_path = s(&v, "start", "path").unwrap_or("").to_owned();
         c.last_dir = s(&v, "start", "last").unwrap_or("").to_owned();
+        c.show_places = bl(&v, "sidebar", "show_places").unwrap_or(true);
+        c.show_devices = bl(&v, "sidebar", "show_devices").unwrap_or(true);
         c
     }
 
@@ -168,6 +174,10 @@ impl Settings {
                 "mode": match self.start { Start::Home => "home", Start::Last => "last", Start::Custom => "custom" },
                 "path": self.start_path,
                 "last": self.last_dir,
+            },
+            "sidebar": {
+                "show_places": self.show_places,
+                "show_devices": self.show_devices,
             },
         });
         let _ = fs::create_dir_all(Self::dir());
