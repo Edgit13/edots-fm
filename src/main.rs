@@ -1,5 +1,6 @@
 mod app;
 mod bookmarks;
+mod compress;
 mod config;
 mod dnd_out;
 mod fsx;

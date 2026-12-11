@@ -342,6 +342,7 @@ pub enum Op {
     Move,
     Trash,
     Delete,
+    Compress,
 }
 
 pub struct Job {
@@ -350,6 +351,7 @@ pub struct Job {
     pub done: Arc<AtomicU64>,
     pub total: Arc<AtomicU64>,
     pub rx: Receiver<Result<usize, String>>,
+    pub target: Option<PathBuf>,
 }
 
 impl Job {
@@ -476,6 +478,7 @@ pub fn spawn_job(op: Op, srcs: Vec<PathBuf>, dest: Option<PathBuf>, ctx: egui::C
         Op::Move => format!("Moving {} item(s)", srcs.len()),
         Op::Trash => format!("Moving {} item(s) to trash", srcs.len()),
         Op::Delete => format!("Deleting {} item(s)", srcs.len()),
+        Op::Compress => String::new(),
     };
     let (d2, t2) = (done.clone(), total.clone());
     std::thread::spawn(move || {
@@ -515,6 +518,7 @@ pub fn spawn_job(op: Op, srcs: Vec<PathBuf>, dest: Option<PathBuf>, ctx: egui::C
                         remove_tree(s).map_err(err)?;
                         d2.fetch_add(1, AO::Relaxed);
                     }
+                    Op::Compress => {}
                 }
                 n += 1;
             }
@@ -523,7 +527,7 @@ pub fn spawn_job(op: Op, srcs: Vec<PathBuf>, dest: Option<PathBuf>, ctx: egui::C
         let _ = tx.send(run());
         ctx.request_repaint();
     });
-    Job { label, op, done, total, rx }
+    Job { label, op, done, total, rx, target: None }
 }
 
 pub fn open_external(p: &Path) {

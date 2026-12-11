@@ -21,6 +21,8 @@ use std::{
 };
 
 mod bookmarks_ui;
+mod compress_ui;
+mod search_ui;
 mod settings_ui;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,6 +45,7 @@ struct Tab {
     cursor: Option<usize>,
     filter: String,
     query: String,
+    snips: std::collections::HashMap<PathBuf, String>,
     query_at: Option<f64>,
     search: Option<SearchRun>,
     loaded_at: f64,
@@ -69,6 +72,7 @@ impl Tab {
             cursor: None,
             filter: String::new(),
             query: String::new(),
+            snips: Default::default(),
             query_at: None,
             search: None,
             loaded_at: -10.0,
@@ -106,14 +110,8 @@ struct DragFiles {
     copy: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Scope {
-    Here,
-    Home,
-    Computer,
-}
-
 enum Act {
+    Compress,
     TogglePin(Vec<PathBuf>),
     PinSelected,
     EditMark(usize),
@@ -183,13 +181,14 @@ impl Tmp {
 pub struct App {
     marks: Vec<Bookmark>,
     mark_edit: Option<bookmarks_ui::MarkEdit>,
+    compress: Option<compress_ui::CompressDlg>,
     mark_drag: Option<usize>,
     mark_rects: Vec<Rect>,
     marks_at: f64,
-    scope: Scope,
-    s_kind: Option<Kind>,
-    s_age: Age,
-    s_contents: bool,
+    so: search_ui::SearchOpts,
+    saved: Vec<search_ui::Saved>,
+    adv_open: bool,
+    search_err: Option<String>,
     search_open: bool,
     search_hidden: bool,
     searching: bool,
@@ -399,6 +398,10 @@ fn loc_label(parent: &Path, base: &Path) -> String {
 }
 
 fn chip(ui: &mut Ui, l: &Look, group: &str, label: &str, on: bool) -> bool {
+    chip_r(ui, l, group, label, on).clicked()
+}
+
+fn chip_r(ui: &mut Ui, l: &Look, group: &str, label: &str, on: bool) -> Response {
     let font = l.font(13.0);
     let w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE).size().x + 24.0;
     let (rect, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
@@ -413,7 +416,7 @@ fn chip(ui: &mut Ui, l: &Look, group: &str, label: &str, on: bool) -> bool {
         p.rect_stroke(rect, rad, Stroke::new(1.0, mix(l.p.outline, l.p.accent, t)), StrokeKind::Inside);
     }
     p.text(rect.center(), Align2::CENTER_CENTER, label, font, mix(l.p.dim, l.p.text, t.max(h)));
-    resp.clicked()
+    resp
 }
 
 fn tag(ui: &mut Ui, l: &Look, text: &str) {
@@ -451,13 +454,14 @@ impl App {
         let mut app = Self {
             marks: bookmarks::load(),
             mark_edit: None,
+            compress: None,
             mark_drag: None,
             mark_rects: vec![],
             marks_at: 0.0,
-            scope: Scope::Here,
-            s_kind: None,
-            s_age: Age::Any,
-            s_contents: false,
+            so: search_ui::SearchOpts::default(),
+            saved: search_ui::load_saved(),
+            adv_open: false,
+            search_err: None,
             search_open: false,
             search_hidden: false,
             searching: false,
@@ -565,24 +569,26 @@ impl App {
     }
 
     fn start_search(&mut self, idx: usize, ctx: &Context) {
-        let text = self.tabs[idx].query.trim().to_owned();
-        if text.is_empty() && self.s_kind.is_none() && self.s_age == Age::Any {
+        self.tabs[idx].query_at = None;
+        let q = match self.build_query(idx).and_then(|q| search::validate(&q).map(|_| q)) {
+            Ok(q) => q,
+            Err(e) => {
+                self.search_err = Some(e);
+                return;
+            }
+        };
+        self.search_err = None;
+        if !q.has_criteria() {
             self.exit_search(idx, ctx);
             return;
         }
-        let root = match self.scope {
-            Scope::Here => self.tabs[idx].path.clone(),
-            Scope::Home => fsx::home(),
-            Scope::Computer => PathBuf::from("/"),
-        };
-        let q = search::Query { text, root, kind: self.s_kind, age: self.s_age, contents: self.s_contents, hidden: self.hidden };
         let handle = search::spawn(q, ctx.clone());
         self.search_hidden = self.hidden;
         let now = ctx.input(|i| i.time);
         let t = &mut self.tabs[idx];
         t.search = Some(SearchRun { handle, running: true, scanned: 0, truncated: false });
-        t.query_at = None;
         t.entries.clear();
+        t.snips.clear();
         t.vis.clear();
         t.sel.clear();
         t.cursor = None;
@@ -598,6 +604,7 @@ impl App {
         let was = t.search.take().is_some();
         t.query.clear();
         t.query_at = None;
+        t.snips.clear();
         if was {
             t.entries.clear();
             t.vis.clear();
@@ -757,7 +764,12 @@ impl App {
             for m in msgs {
                 match m {
                     search::Msg::Batch(v, sc) => {
-                        t.entries.extend(v);
+                        for h in v {
+                            if let Some(sn) = h.snippet {
+                                t.snips.insert(h.entry.path.clone(), sn);
+                            }
+                            t.entries.push(h.entry);
+                        }
                         t.dirty = true;
                         if let Some(sr) = &mut t.search {
                             sr.scanned = sc;
@@ -848,8 +860,17 @@ impl App {
                         Op::Move => "Moved",
                         Op::Trash => "Moved to trash:",
                         Op::Delete => "Deleted",
+                        Op::Compress => "Compressed",
                     };
-                    self.toast(ctx, format!("{verb} {n} item(s)"), false);
+                    if let (Op::Compress, Some(t)) = (j.op, j.target.clone()) {
+                        let nm = t.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.toast(ctx, format!("Created {nm}"), false);
+                        if t.parent() == Some(self.t().path.as_path()) {
+                            self.pending = Some((t, false));
+                        }
+                    } else {
+                        self.toast(ctx, format!("{verb} {n} item(s)"), false);
+                    }
                 }
                 Err(e) => self.toast(ctx, e, true),
             }
@@ -915,8 +936,12 @@ impl App {
         let mut hidden = false;
         let mut search = false;
         let mut settings = false;
+        let mut panel = false;
         let mark_paths: Vec<PathBuf> = self.marks.iter().map(|m| m.path.clone()).collect();
         ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F) {
+                panel = true;
+            }
             if i.consume_key(Modifiers::COMMAND, Key::D) {
                 acts.push(Act::TogglePin(vec![]));
             }
@@ -1031,6 +1056,13 @@ impl App {
         if search {
             self.focus_search = true;
         }
+        if panel {
+            self.search_open = !self.search_open;
+            if self.search_open {
+                self.focus_search = true;
+                self.adv_open = true;
+            }
+        }
         if settings {
             self.settings_open = !self.settings_open;
         }
@@ -1074,6 +1106,10 @@ impl App {
                 Act::TogglePin(v) => {
                     let v = if v.is_empty() { vec![self.t().path.clone()] } else { v };
                     self.toggle_pins(ctx, v);
+                }
+                Act::Compress => {
+                    let s = self.selected();
+                    self.open_compress(s);
                 }
                 Act::PinSelected => {
                     let s = self.selected();
@@ -1756,56 +1792,6 @@ impl App {
         }
     }
 
-    fn ui_searchbar(&mut self, ui: &mut Ui, l: &Look) {
-        let a = self.active;
-        let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            tag(ui, l, "Search in");
-            for (sc, name) in [(Scope::Here, "This folder"), (Scope::Home, "Home"), (Scope::Computer, "Computer")] {
-                if chip(ui, l, "scope", name, self.scope == sc) {
-                    self.scope = sc;
-                    changed = true;
-                }
-            }
-            ui.add_space(10.0);
-            if chip(ui, l, "contents", "File contents", self.s_contents) {
-                self.s_contents = !self.s_contents;
-                changed = true;
-            }
-            ui.end_row();
-            tag(ui, l, "Type");
-            let kinds: [(&str, Option<Kind>); 9] = [
-                ("Any", None),
-                ("Folders", Some(Kind::Folder)),
-                ("Images", Some(Kind::Image)),
-                ("Audio", Some(Kind::Audio)),
-                ("Video", Some(Kind::Video)),
-                ("Documents", Some(Kind::Doc)),
-                ("PDF", Some(Kind::Pdf)),
-                ("Archives", Some(Kind::Archive)),
-                ("Code", Some(Kind::Code)),
-            ];
-            for (name, k) in kinds {
-                if chip(ui, l, "kind", name, self.s_kind == k) {
-                    self.s_kind = k;
-                    changed = true;
-                }
-            }
-            ui.end_row();
-            tag(ui, l, "Modified");
-            for age in Age::ALL {
-                if chip(ui, l, "age", age.name(), self.s_age == age) {
-                    self.s_age = age;
-                    changed = true;
-                }
-            }
-        });
-        if changed {
-            self.tabs[a].query_at = Some(0.0);
-        }
-    }
-
     fn ui_status(&mut self, ui: &mut Ui, l: &Look) {
         let t = self.t();
         let n = t.vis.len();
@@ -2110,11 +2096,16 @@ impl App {
             text_at(ui, clip, pos2(name_x, rect_s.center().y), Align2::LEFT_CENTER, &label, l.font(14.0), tc);
             if self.searching {
                 let loc = loc_label(e.path.parent().unwrap_or(Path::new("/")), &self.search_base);
-                if !loc.is_empty() {
-                    let gw = ui.painter().layout_no_wrap(label.clone(), l.font(14.0), tc).size().x;
-                    let x = name_x + gw + 14.0;
+                let gw = ui.painter().layout_no_wrap(label.clone(), l.font(14.0), tc).size().x;
+                let mut x = name_x + gw + 14.0;
+                if !loc.is_empty() && x < c.name_max - 24.0 {
+                    let lw = ui.painter().layout_no_wrap(loc.clone(), l.label(12.0), dc).size().x;
+                    text_at(ui, clip, pos2(x, rect_s.center().y), Align2::LEFT_CENTER, &loc, l.label(12.0), dc.gamma_multiply(0.75));
+                    x += lw + 12.0;
+                }
+                if let Some(sn) = self.tabs[a].snips.get(&e.path) {
                     if x < c.name_max - 24.0 {
-                        text_at(ui, clip, pos2(x, rect_s.center().y), Align2::LEFT_CENTER, &loc, l.label(12.0), dc.gamma_multiply(0.75));
+                        text_at(ui, clip, pos2(x, rect_s.center().y), Align2::LEFT_CENTER, sn, l.label(12.0), l.p.accent.gamma_multiply(0.85 * alpha));
                     }
                 }
             }
@@ -2290,6 +2281,7 @@ impl App {
         }
         ui.separator();
         act(ui, "Rename", Act::Rename(e.path.clone()), &mut v);
+        act(ui, "Compress…", Act::Compress, &mut v);
         let pinned = self.is_pinned(&e.path);
         act(ui, if pinned { "Unpin from sidebar" } else { "Pin to sidebar" }, Act::PinSelected, &mut v);
         act(ui, "Move to trash", Act::Trash, &mut v);
@@ -2331,6 +2323,7 @@ impl App {
 
     fn ui_overlays(&mut self, ctx: &Context, l: &Look) {
         self.ui_mark_dialog(ctx, l);
+        self.ui_compress_dialog(ctx, l);
         // dialogs
         if let Some(d) = self.dialog.take() {
             let mut keep = true;

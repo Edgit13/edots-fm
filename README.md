@@ -36,3 +36,30 @@ Pin: Ctrl+D, the star in the address bar, or right-click -> "Pin to sidebar". Ct
 On a pin: click = open, middle-click = new tab, drag = reorder, right-click = Edit (name, icon, color),
 move up/down, remove, copy path. Missing paths are dimmed. IPC: `pin <path>` toggles a pin.
 Settings -> Sidebar: hide default places / devices to keep only your pins.
+
+## Advanced search
+
+`Ctrl+Shift+F` (or the funnel button → *Advanced*) opens the full panel:
+scope (folder / Home / Computer / custom path), subfolders, skip `.git`/`node_modules`/`target`,
+match mode (words / exact phrase / wildcard `* ?` / regex) + match case, file **contents** with the
+first matching line shown in results, several file types at once, extensions, Modified / Created /
+Accessed with presets or a `YYYY-MM-DD` range, size presets or min/max (`500kb`, `2gb`).
+
+Operators in the search box: `ext:png,jpg` `type:image` `size:>5mb` `size:1mb..10mb` `modified:7d`
+`path:docs` `-skipword` `"exact phrase"`.
+
+Saved searches live in `~/.config/edots-fm/searches.json` (click to apply, right-click to delete).
+
+## Compress…
+
+Right-click → **Compress…** (works on a multi-selection). Choose the name, format
+(`.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, `.7z`, `.tar`), compression level, an optional
+password and, for `.7z`, split volumes (`-v<N>m`). Runs in the background with the usual progress bar and
+selects the new archive when done.
+
+* zip (AES-256 password), tar, tar.gz are written natively — no external tools needed.
+* tar.xz / tar.zst / tar.bz2 need `tar` + `xz` / `zstd` / `bzip2`; `.7z` needs `7zz`, `7z` or `7za`
+  (Arch: `pacman -S 7zip` or `p7zip`). Formats whose tool is missing say what to install.
+* "ZipCrypto (compatible)" uses the `zip` tool: weak, but opens in Windows Explorer; its password is
+  visible in `ps` to other local users while the archive is created (AES-256 / 7z are fed via stdin or in-process).
+* `cargo test compress -- --ignored` creates every format and verifies it with unzip / 7z / tar.
